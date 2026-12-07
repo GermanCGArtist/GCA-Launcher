@@ -1,0 +1,461 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod releases;
+#[allow(dead_code)]
+mod theme;
+
+use std::{
+    fs::{self, File, OpenOptions},
+    path::PathBuf,
+    sync::mpsc::{self, Receiver},
+};
+
+use anyhow::{Context, Result};
+use directories::ProjectDirs;
+use eframe::egui::{self, RichText};
+use releases::{App, Installed, Release};
+use theme::{ButtonTone, Palette, ThemePreset, term_button, term_surface};
+
+const TITLE: &str = "GCA Launcher";
+
+enum Event {
+    Checked(usize, Result<Option<Release>>),
+    Progress(f32),
+    Installed(usize, Result<Installed>),
+}
+
+struct Launcher {
+    root: PathBuf,
+    apps: Vec<App>,
+    installed: Vec<Option<Installed>>,
+    releases: Vec<Option<Release>>,
+    checked: Vec<bool>,
+    selected: usize,
+    asset: Option<String>,
+    repository: String,
+    busy: Option<&'static str>,
+    progress: Option<f32>,
+    status: Option<(String, bool)>,
+    events: Option<Receiver<Event>>,
+    confirm_uninstall: bool,
+    _lock: File,
+}
+
+impl Launcher {
+    fn new() -> Result<Self> {
+        let root = ProjectDirs::from("com", "GermanCGArtist", "GCA Launcher")
+            .context("Could not locate the user data directory")?
+            .data_local_dir()
+            .to_owned();
+        fs::create_dir_all(&root)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join("launcher.lock"))?;
+        lock.try_lock()
+            .context("GCA Launcher is already using this library")?;
+        let apps: Vec<App> = match releases::read_json(&root.join("library.json"))? {
+            Some(apps) => apps,
+            None => ["Duerer", "Stage", "modsundbots"]
+                .iter()
+                .map(|name| App::parse(&format!("GermanCGArtist/{name}")))
+                .collect::<Result<_>>()?,
+        };
+        let apps: Vec<App> = apps
+            .iter()
+            .map(|app| App::parse(&app.repo))
+            .collect::<Result<_>>()?;
+        let mut status = None;
+        let installed = apps
+            .iter()
+            .map(|app| match app.installed(&root) {
+                Ok(installation) => installation,
+                Err(error) => {
+                    status = Some((format!("{error:#}"), true));
+                    None
+                }
+            })
+            .collect();
+        let count = apps.len();
+        Ok(Self {
+            root,
+            apps,
+            installed,
+            status,
+            releases: vec![None; count],
+            checked: vec![false; count],
+            selected: 0,
+            asset: None,
+            repository: String::new(),
+            busy: None,
+            progress: None,
+            events: None,
+            confirm_uninstall: false,
+            _lock: lock,
+        })
+    }
+
+    fn set_status(&mut self, result: Result<()>, success: &str) {
+        self.status = Some(match result {
+            Ok(()) => (success.to_owned(), false),
+            Err(error) => (format!("{error:#}"), true),
+        });
+    }
+
+    fn add(&mut self) -> Result<()> {
+        let app = App::parse(&self.repository)?;
+        if let Some(index) = self
+            .apps
+            .iter()
+            .position(|existing| existing.repo.eq_ignore_ascii_case(&app.repo))
+        {
+            self.select(index);
+        } else {
+            let installation = app.installed(&self.root)?;
+            let mut apps = self.apps.clone();
+            apps.push(app);
+            releases::write_json(&self.root.join("library.json"), &apps)?;
+            self.apps = apps;
+            self.installed.push(installation);
+            self.releases.push(None);
+            self.checked.push(false);
+            self.select(self.apps.len() - 1);
+        }
+        self.repository.clear();
+        Ok(())
+    }
+
+    fn remove_repository(&mut self, index: usize) -> Result<()> {
+        let mut apps = self.apps.clone();
+        apps.remove(index);
+        releases::write_json(&self.root.join("library.json"), &apps)?;
+        self.apps = apps;
+        self.installed.remove(index);
+        self.releases.remove(index);
+        self.checked.remove(index);
+        self.asset = None;
+        self.selected = index.min(self.apps.len().saturating_sub(1));
+        if !self.apps.is_empty() {
+            self.select(self.selected);
+        }
+        Ok(())
+    }
+
+    fn select(&mut self, index: usize) {
+        self.selected = index;
+        self.asset = self.releases[index].as_ref().and_then(Release::suggested);
+        self.confirm_uninstall = false;
+        self.status = None;
+    }
+
+    fn check(&mut self, ctx: &egui::Context) {
+        let index = self.selected;
+        let app = self.apps[index].clone();
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        self.busy = Some("Checking GitHub…");
+        self.status = None;
+        self.events = Some(receiver);
+        std::thread::spawn(move || {
+            let result = releases::client().and_then(|client| releases::latest(&client, &app));
+            let _ = sender.send(Event::Checked(index, result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn install(&mut self, ctx: &egui::Context, release: Release, asset: String) {
+        let index = self.selected;
+        let app = self.apps[index].clone();
+        let root = self.root.clone();
+        let ctx = ctx.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.busy = Some("Downloading and installing…");
+        self.progress = Some(0.0);
+        self.status = None;
+        self.events = Some(receiver);
+        std::thread::spawn(move || {
+            let result = releases::client().and_then(|client| {
+                releases::install(&client, &app, &root, &release, &asset, |progress| {
+                    let _ = sender.send(Event::Progress(progress));
+                    ctx.request_repaint();
+                })
+            });
+            let _ = sender.send(Event::Installed(index, result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll(&mut self) {
+        while let Some(receiver) = &self.events {
+            match receiver.try_recv() {
+                Ok(Event::Progress(progress)) => self.progress = Some(progress),
+                Ok(Event::Checked(index, result)) => {
+                    match result {
+                        Ok(release) => {
+                            self.releases[index] = release;
+                            self.checked[index] = true;
+                            self.asset = self.releases[index].as_ref().and_then(Release::suggested);
+                        }
+                        Err(error) => self.set_status(Err(error), ""),
+                    }
+                    self.clear_job();
+                }
+                Ok(Event::Installed(index, result)) => {
+                    match result {
+                        Ok(installation) => {
+                            self.installed[index] = Some(installation);
+                            self.set_status(Ok(()), "Release installed.");
+                        }
+                        Err(error) => self.set_status(Err(error), ""),
+                    }
+                    self.clear_job();
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.clear_job();
+                    self.set_status(
+                        Err(anyhow::anyhow!("The background task ended unexpectedly.")),
+                        "",
+                    );
+                }
+            }
+        }
+    }
+
+    fn clear_job(&mut self) {
+        self.busy = None;
+        self.progress = None;
+        self.events = None;
+    }
+
+    fn detail(&mut self, ui: &mut egui::Ui, palette: &Palette, ctx: &egui::Context) {
+        let index = self.selected;
+        let Some(app) = self.apps.get(index).cloned() else {
+            ui.label("Add a GitHub repository to get started.");
+            return;
+        };
+        let installation = self.installed[index].clone();
+        let release = self.releases[index].clone();
+        ui.heading(RichText::new(app.name()).monospace().size(30.0));
+        ui.horizontal_wrapped(|ui| {
+            ui.hyperlink_to(&app.repo, app.url());
+        });
+        if installation.is_none()
+            && term_button(ui, palette, "Remove from library", ButtonTone::Subtle).clicked()
+        {
+            let result = self.remove_repository(index);
+            self.set_status(result, "Repository removed.");
+            return;
+        }
+        ui.add_space(14.0);
+        term_surface(ui, palette, |ui| {
+            ui.set_min_width(ui.available_width());
+            theme::section_header(ui, palette, "Installed", palette.focus);
+            if let Some(installed) = &installation {
+                ui.label(format!("{}  ·  {}", installed.tag, installed.asset));
+                if installed.targets.is_empty() {
+                    ui.label("This archive has no launchable executable for this platform.");
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    for target in &installed.targets {
+                        let label = target.file_stem().unwrap_or_default().to_string_lossy();
+                        if term_button(ui, palette, &format!("Launch {label}"), ButtonTone::Cta)
+                            .clicked()
+                        {
+                            self.set_status(
+                                installed.launch(&app, &self.root, target),
+                                "Launch requested.",
+                            );
+                        }
+                    }
+                    if term_button(ui, palette, "Uninstall…", ButtonTone::Danger).clicked() {
+                        self.confirm_uninstall = true;
+                    }
+                });
+            } else {
+                ui.label("No release installed");
+            }
+        });
+        ui.add_space(10.0);
+        term_surface(ui, palette, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                theme::section_header(ui, palette, "GitHub release", palette.player);
+                if term_button(ui, palette, "Check latest", ButtonTone::Secondary).clicked() {
+                    self.check(ctx);
+                }
+            });
+            if let Some(release) = release {
+                ui.label(&release.tag_name);
+                if release.choices().next().is_none() {
+                    ui.label("This release has no ZIP or TAR.GZ downloads.");
+                    return;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    egui::ComboBox::from_id_salt(("archive", index))
+                        .selected_text(self.asset.as_deref().unwrap_or("Choose release archive"))
+                        .show_ui(ui, |ui| {
+                            for asset in release.choices() {
+                                ui.selectable_value(
+                                    &mut self.asset,
+                                    Some(asset.name.clone()),
+                                    &asset.name,
+                                );
+                            }
+                        });
+                    if let Some(asset) = self.asset.clone() {
+                        let label = match &installation {
+                            Some(installed)
+                                if installed.tag == release.tag_name
+                                    && installed.asset == asset =>
+                            {
+                                "Reinstall"
+                            }
+                            Some(_) => "Update",
+                            None => "Install",
+                        };
+                        if term_button(ui, palette, label, ButtonTone::Cta).clicked() {
+                            self.install(ctx, release, asset);
+                        }
+                    }
+                });
+            } else if self.checked[index] {
+                ui.label("No published stable release found.");
+            }
+        });
+        if self.confirm_uninstall {
+            ui.add_space(10.0);
+            term_surface(ui, palette, |ui| {
+                ui.label(format!(
+                    "Remove the managed installation of {}?",
+                    app.name()
+                ));
+                ui.horizontal(|ui| {
+                    if term_button(ui, palette, "Cancel", ButtonTone::Secondary).clicked() {
+                        self.confirm_uninstall = false;
+                    }
+                    if term_button(ui, palette, "Uninstall", ButtonTone::Danger).clicked() {
+                        let result = app.uninstall(&self.root);
+                        if result.is_ok() {
+                            self.installed[index] = None;
+                        }
+                        self.set_status(result, "Release uninstalled.");
+                        self.confirm_uninstall = false;
+                    }
+                });
+            });
+        }
+    }
+}
+
+impl eframe::App for Launcher {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.poll();
+        if self.busy.is_some() && ctx.input(|input| input.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        let palette = Palette::for_preset(ThemePreset::SynthTerminal);
+        theme::paint_dot_grid_backdrop(ctx, &palette);
+        egui::SidePanel::left("library")
+            .exact_width(212.0)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(palette.panel).inner_margin(14))
+            .show(ctx, |ui| {
+                ui.heading(RichText::new(TITLE).monospace().strong());
+                ui.add_space(16.0);
+                theme::section_header(ui, &palette, "App library", palette.focus);
+                ui.add_enabled_ui(self.busy.is_none(), |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height((ui.available_height() - 90.0).max(80.0))
+                        .show(ui, |ui| {
+                            for index in 0..self.apps.len() {
+                                let name = self.apps[index].name();
+                                let label = if self.installed[index].is_some() {
+                                    format!("{name}  ●")
+                                } else {
+                                    name.to_owned()
+                                };
+                                let tone = if index == self.selected {
+                                    ButtonTone::Focus
+                                } else {
+                                    ButtonTone::Secondary
+                                };
+                                if term_button(ui, &palette, &label, tone).clicked() {
+                                    self.select(index);
+                                    if !self.checked[index] {
+                                        self.check(ctx);
+                                    }
+                                }
+                            }
+                        });
+                    ui.add_space(12.0);
+                    theme::term_divider(ui, &palette);
+                    let input = ui.add(
+                        egui::TextEdit::singleline(&mut self.repository)
+                            .hint_text("owner/repository"),
+                    );
+                    let submitted =
+                        input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if term_button(ui, &palette, "Add repository", ButtonTone::Secondary).clicked()
+                        || submitted
+                    {
+                        match self.add() {
+                            Ok(()) => self.check(ctx),
+                            Err(error) => self.set_status(Err(error), ""),
+                        }
+                    }
+                });
+            });
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().inner_margin(20))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.add_enabled_ui(self.busy.is_none(), |ui| self.detail(ui, &palette, ctx));
+                    ui.add_space(10.0);
+                    if let Some(message) = self.busy {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(message);
+                        });
+                    }
+                    if let Some(progress) = self.progress {
+                        theme::term_progress_bar(ui, &palette, progress, ui.available_width());
+                    }
+                    if let Some((message, error)) = &self.status {
+                        ui.colored_label(
+                            if *error {
+                                palette.danger
+                            } else {
+                                palette.player
+                            },
+                            message,
+                        );
+                    }
+                });
+            });
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    eframe::run_native(
+        TITLE,
+        eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([900.0, 550.0])
+                .with_min_inner_size([670.0, 420.0]),
+            ..Default::default()
+        },
+        Box::new(|cc| {
+            theme::apply_theme(&cc.egui_ctx, ThemePreset::SynthTerminal);
+            let mut launcher =
+                Launcher::new().map_err(|error| std::io::Error::other(format!("{error:#}")))?;
+            if !launcher.apps.is_empty() && launcher.status.is_none() {
+                launcher.check(&cc.egui_ctx);
+            }
+            Ok(Box::new(launcher))
+        }),
+    )
+}
