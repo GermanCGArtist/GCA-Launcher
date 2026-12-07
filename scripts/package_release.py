@@ -55,7 +55,7 @@ def package(target, platform, arch, version):
     with archive_path.open("rb") as file:
         digest = hashlib.file_digest(file, "sha256").hexdigest()
     archive_path.with_suffix(".zip.sha256").write_text(
-        f"{digest}  {archive_path.name}\n", encoding="utf-8"
+        f"{digest}  {archive_path.name}\n", encoding="utf-8", newline="\n"
     )
 
 
