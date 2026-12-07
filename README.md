@@ -4,7 +4,9 @@ A native desktop launcher for GermanCGArtist’s GitHub apps. The library starts
 
 ## Run
 
-Install [Rust](https://rustup.rs/) and run this from the checkout:
+Download a prebuilt archive from [GitHub Releases](https://github.com/GermanCGArtist/GCA-Launcher/releases). Extract it and open the executable or macOS app bundle.
+
+To build from source, install [Rust](https://rustup.rs/) and run this from the checkout:
 
 ```sh
 cargo run --locked

@@ -1,0 +1,87 @@
+name: Build and publish release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            platform: macos
+            arch: aarch64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            platform: macos
+            arch: x86_64
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            platform: windows
+            arch: x86_64
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.platform }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libgl1-mesa-dev libxkbcommon-dev libwayland-dev libx11-dev libxi-dev
+      - name: Build and test
+        run: |
+          rustup update stable --no-self-update
+          rustup target add --toolchain stable "$TARGET"
+          cargo +stable test --locked --target "$TARGET"
+          cargo +stable build --release --locked --target "$TARGET"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Package
+        run: |
+          python scripts/package_release.py "$TARGET" "$PLATFORM" "$ARCH" "${GITHUB_REF_NAME#v}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum --check --strict ./*.sha256
+          gh release create "$GITHUB_REF_NAME" ./*.zip ./*.sha256 \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "GCA Launcher $GITHUB_REF_NAME" \
+            --notes "Download and extract the ZIP for your operating system and CPU. Open GCA Launcher.app on macOS, gca-launcher.exe on Windows, or gca-launcher on Linux. The macOS bundles are ad hoc signed and are not notarized. SHA-256 checksums are provided alongside each archive."
