@@ -16,6 +16,10 @@ cargo run --locked
 
 The launcher targets macOS, Windows, and Linux. Linux builds may require the development packages for your window system and graphics stack.
 
+## Project icons
+
+The launcher matches project logos by GitHub repository name for Dürer, GCA Launcher, Liskov, Liskov Extras, Manhattan, Manhattan Fleet Server, Mods und Bots, Neurat, Stage, and Vitruvius. Original PNG and Blender icon resources are kept in [`icons/`](icons/).
+
 ## Launcher updates
 
 Select **Check launcher updates**, then **Install launcher** when a newer stable release is available. The launcher downloads the ZIP for your current platform directly from GitHub and verifies its SHA-256 checksum. Close and reopen the launcher after installation. Keep the launcher in a writable folder so it can replace its own executable or app bundle.
