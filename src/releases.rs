@@ -200,49 +200,7 @@ pub fn install(
     let staging = tempfile::Builder::new()
         .prefix("release-")
         .tempdir_in(&folder)?;
-    let mut archive = tempfile::tempfile_in(&folder)?;
-    let mut response = download(client, asset)?;
-    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
-    let mut buffer = [0; 65536];
-    let mut received = 0u64;
-    let mut last_percent = 0;
-    loop {
-        let count = response.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        archive.write_all(&buffer[..count])?;
-        hasher.update(&buffer[..count]);
-        received += count as u64;
-        let percent = (received * 100 / asset.size.max(1)).min(100);
-        if percent != last_percent {
-            progress(percent as f32 / 100.0);
-            last_percent = percent;
-        }
-    }
-    ensure!(
-        asset.size == received,
-        "Release download size did not match GitHub metadata"
-    );
-    if let Some(checksum) = release
-        .assets
-        .iter()
-        .find(|other| other.name == format!("{}.sha256", asset.name))
-    {
-        let mut text = String::new();
-        download(client, checksum)?
-            .take(4096)
-            .read_to_string(&mut text)?;
-        let expected = text.split_whitespace().next().unwrap_or_default();
-        ensure!(
-            hex::encode(hasher.finish()).eq_ignore_ascii_case(expected),
-            "SHA-256 verification failed"
-        );
-    }
-
-    use std::io::{Seek, SeekFrom};
-    archive.seek(SeekFrom::Start(0))?;
-    unpack(archive, &asset.name, staging.path())?;
+    download_and_unpack(client, release, asset, staging.path(), false, progress)?;
     let mut targets = Vec::new();
     find_targets(staging.path(), staging.path(), &mut targets)?;
     targets.sort();
@@ -288,6 +246,68 @@ pub fn install(
         let _ = fs::remove_dir_all(folder.join(previous.directory));
     }
     Ok(installed)
+}
+
+pub fn download_and_unpack(
+    client: &Client,
+    release: &Release,
+    asset: &Asset,
+    destination: &Path,
+    require_checksum: bool,
+    progress: impl Fn(f32),
+) -> Result<()> {
+    let mut archive = tempfile::tempfile_in(destination)?;
+    let mut response = download(client, asset)?;
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = [0; 65536];
+    let mut received = 0u64;
+    let mut last_percent = 0;
+    loop {
+        let count = response.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        received += count as u64;
+        ensure!(
+            received <= asset.size,
+            "Release download exceeded its expected size"
+        );
+        archive.write_all(&buffer[..count])?;
+        hasher.update(&buffer[..count]);
+        let percent = (received * 100 / asset.size.max(1)).min(100);
+        if percent != last_percent {
+            progress(percent as f32 / 100.0);
+            last_percent = percent;
+        }
+    }
+    ensure!(
+        asset.size == received,
+        "Release download size did not match GitHub metadata"
+    );
+    let checksum_name = format!("{}.sha256", asset.name);
+    let checksum = release
+        .assets
+        .iter()
+        .find(|other| other.name == checksum_name);
+    ensure!(
+        !require_checksum || checksum.is_some(),
+        "The release has no SHA-256 checksum"
+    );
+    if let Some(checksum) = checksum {
+        let mut text = String::new();
+        download(client, checksum)?
+            .take(4096)
+            .read_to_string(&mut text)?;
+        let expected = text.split_whitespace().next().unwrap_or_default();
+        ensure!(
+            hex::encode(hasher.finish()).eq_ignore_ascii_case(expected),
+            "SHA-256 verification failed"
+        );
+    }
+
+    use std::io::{Seek, SeekFrom};
+    archive.seek(SeekFrom::Start(0))?;
+    unpack(archive, &asset.name, destination)
 }
 
 fn download(client: &Client, asset: &Asset) -> Result<reqwest::blocking::Response> {

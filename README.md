@@ -1,5 +1,7 @@
 # GCA Launcher
 
+<img src="assets/gca-launcher.png" width="112" alt="GCA Launcher logo">
+
 A native desktop launcher for GermanCGArtist’s GitHub apps. The library starts with **Dürer**, **Stage**, and **Mods und Bots**. The Rust interface uses the same eframe/egui theme and terminal controls as [Mods und Bots](https://github.com/GermanCGArtist/modsundbots).
 
 ## Run
@@ -13,6 +15,12 @@ cargo run --locked
 ```
 
 The launcher targets macOS, Windows, and Linux. Linux builds may require the development packages for your window system and graphics stack.
+
+## Launcher updates
+
+Select **Check launcher updates**, then **Install launcher** when a newer stable release is available. The launcher downloads the ZIP for your current platform directly from GitHub and verifies its SHA-256 checksum. Close and reopen the launcher after installation. Keep the launcher in a writable folder so it can replace its own executable or app bundle.
+
+Release archives include the launcher’s application code and Rust dependencies. They require the host operating system’s desktop and graphics runtime. The Windows build links the C runtime statically. Linux builds target the Ubuntu 24.04 system ABI and use the desktop’s X11 or Wayland and OpenGL libraries.
 
 ## Manage apps
 

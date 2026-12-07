@@ -54,6 +54,18 @@ jobs:
           rustup target add --toolchain stable "$TARGET"
           cargo +stable test --locked --target "$TARGET"
           cargo +stable build --release --locked --target "$TARGET"
+      - name: Check Linux runtime linkage
+        if: runner.os == 'Linux'
+        run: |
+          ldd "target/$TARGET/release/gca-launcher" | tee /tmp/gca-linkage.txt
+          if grep -Eq 'not found|lib(ssl|crypto)\.so|/usr/local/|/home/' /tmp/gca-linkage.txt; then
+            exit 1
+          fi
+      - name: Check macOS runtime linkage
+        if: runner.os == 'macOS'
+        run: |
+          otool -L "target/$TARGET/release/gca-launcher"
+          otool -L "target/$TARGET/release/gca-launcher" | awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// { invalid = 1 } END { exit invalid }'
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -84,4 +96,10 @@ jobs:
           sha256sum --check --strict ./*.sha256
           gh release create "$GITHUB_REF_NAME" ./*.zip ./*.sha256 \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "GCA Launcher $GITHUB_REF_NAME" \
-            --notes "Download and extract the ZIP for your operating system and CPU. Open GCA Launcher.app on macOS, gca-launcher.exe on Windows, or gca-launcher on Linux. The macOS bundles are ad hoc signed and are not notarized. SHA-256 checksums are provided alongside each archive."
+            --notes-file - <<'NOTES'
+          Download and extract the ZIP for your operating system and CPU. Open GCA Launcher.app on macOS, gca-launcher.exe on Windows, or gca-launcher on Linux.
+
+          This release adds rounded project logos and an in-app GitHub updater. After installing this release, select **Check launcher updates** in a writable installation to get future versions.
+
+          The archives include the launcher’s application dependencies. Linux uses the desktop and graphics libraries provided by the system. The macOS bundles are ad hoc signed and are not notarized. Each download has a SHA-256 checksum.
+          NOTES

@@ -1,8 +1,10 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod branding;
 mod releases;
 #[allow(dead_code)]
 mod theme;
+mod updater;
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -22,6 +24,8 @@ enum Event {
     Checked(usize, Result<Option<Release>>),
     Progress(f32),
     Installed(usize, Result<Installed>),
+    LauncherChecked(Result<Option<Release>>),
+    LauncherUpdated(Result<()>),
 }
 
 struct Launcher {
@@ -38,6 +42,8 @@ struct Launcher {
     status: Option<(String, bool)>,
     events: Option<Receiver<Event>>,
     confirm_uninstall: bool,
+    launcher_update: Option<Release>,
+    restart_required: bool,
     _lock: File,
 }
 
@@ -92,6 +98,8 @@ impl Launcher {
             progress: None,
             events: None,
             confirm_uninstall: false,
+            launcher_update: None,
+            restart_required: false,
             _lock: lock,
         })
     }
@@ -186,6 +194,38 @@ impl Launcher {
         });
     }
 
+    fn check_launcher(&mut self, ctx: &egui::Context) {
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        self.busy = Some("Checking for launcher updates…");
+        self.status = None;
+        self.events = Some(receiver);
+        std::thread::spawn(move || {
+            let result = releases::client().and_then(|client| updater::check(&client));
+            let _ = sender.send(Event::LauncherChecked(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn update_launcher(&mut self, ctx: &egui::Context, release: Release) {
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        self.busy = Some("Downloading and verifying the launcher update…");
+        self.status = None;
+        self.progress = Some(0.0);
+        self.events = Some(receiver);
+        std::thread::spawn(move || {
+            let result = releases::client().and_then(|client| {
+                updater::install(&client, &release, |progress| {
+                    let _ = sender.send(Event::Progress(progress));
+                    ctx.request_repaint();
+                })
+            });
+            let _ = sender.send(Event::LauncherUpdated(result));
+            ctx.request_repaint();
+        });
+    }
+
     fn poll(&mut self) {
         while let Some(receiver) = &self.events {
             match receiver.try_recv() {
@@ -211,6 +251,29 @@ impl Launcher {
                     }
                     self.clear_job();
                 }
+                Ok(Event::LauncherChecked(result)) => {
+                    match result {
+                        Ok(update) => {
+                            self.launcher_update = update;
+                            let status = if self.launcher_update.is_some() {
+                                "A launcher update is available."
+                            } else {
+                                "GCA Launcher is up to date."
+                            };
+                            self.set_status(Ok(()), status);
+                        }
+                        Err(error) => self.set_status(Err(error), ""),
+                    }
+                    self.clear_job();
+                }
+                Ok(Event::LauncherUpdated(result)) => {
+                    if result.is_ok() {
+                        self.restart_required = true;
+                        self.launcher_update = None;
+                    }
+                    self.set_status(result, "Launcher update installed.");
+                    self.clear_job();
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.clear_job();
@@ -227,6 +290,29 @@ impl Launcher {
         self.busy = None;
         self.progress = None;
         self.events = None;
+    }
+
+    fn launcher_controls(&mut self, ui: &mut egui::Ui, palette: &Palette, ctx: &egui::Context) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{TITLE} v{}", env!("CARGO_PKG_VERSION")));
+            ui.add_enabled_ui(self.busy.is_none(), |ui| {
+                if self.restart_required {
+                    ui.colored_label(
+                        palette.player,
+                        "Close and reopen the launcher to finish updating.",
+                    );
+                } else if let Some(update) = self.launcher_update.clone() {
+                    let label = format!("Install launcher {}", update.tag_name);
+                    if term_button(ui, palette, &label, ButtonTone::Focus).clicked() {
+                        self.update_launcher(ctx, update);
+                    }
+                } else if term_button(ui, palette, "Check launcher updates", ButtonTone::Secondary)
+                    .clicked()
+                {
+                    self.check_launcher(ctx);
+                }
+            });
+        });
     }
 
     fn detail(&mut self, ui: &mut egui::Ui, palette: &Palette, ctx: &egui::Context) {
@@ -363,7 +449,10 @@ impl eframe::App for Launcher {
             .resizable(false)
             .frame(egui::Frame::new().fill(palette.panel).inner_margin(14))
             .show(ctx, |ui| {
-                ui.heading(RichText::new(TITLE).monospace().strong());
+                ui.horizontal(|ui| {
+                    branding::launcher(ui, 32.0);
+                    ui.heading(RichText::new(TITLE).monospace().strong());
+                });
                 ui.add_space(16.0);
                 theme::section_header(ui, &palette, "App library", palette.focus);
                 ui.add_enabled_ui(self.busy.is_none(), |ui| {
@@ -382,7 +471,13 @@ impl eframe::App for Launcher {
                                 } else {
                                     ButtonTone::Secondary
                                 };
-                                if term_button(ui, &palette, &label, tone).clicked() {
+                                let selected = ui
+                                    .horizontal(|ui| {
+                                        branding::app(ui, &self.apps[index].repo, 26.0);
+                                        term_button(ui, &palette, &label, tone).clicked()
+                                    })
+                                    .inner;
+                                if selected {
                                     self.select(index);
                                     if !self.checked[index] {
                                         self.check(ctx);
@@ -413,6 +508,9 @@ impl eframe::App for Launcher {
             .frame(egui::Frame::new().inner_margin(20))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
+                    self.launcher_controls(ui, &palette, ctx);
+                    theme::term_divider(ui, &palette);
+                    ui.add_space(8.0);
                     ui.add_enabled_ui(self.busy.is_none(), |ui| self.detail(ui, &palette, ctx));
                     ui.add_space(10.0);
                     if let Some(message) = self.busy {
@@ -444,6 +542,7 @@ fn main() -> eframe::Result<()> {
         TITLE,
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
+                .with_icon(branding::window_icon())
                 .with_inner_size([900.0, 550.0])
                 .with_min_inner_size([670.0, 420.0]),
             ..Default::default()

@@ -24,6 +24,9 @@ def package(target, platform, arch, version):
             contents = bundle / "Contents"
             destination = contents / "MacOS" / executable
             destination.parent.mkdir(parents=True)
+            resources = contents / "Resources"
+            resources.mkdir()
+            shutil.copy2("assets/AppIcon.icns", resources / "AppIcon.icns")
             with (contents / "Info.plist").open("wb") as file:
                 plistlib.dump(
                     {
@@ -32,6 +35,7 @@ def package(target, platform, arch, version):
                         "CFBundleDisplayName": "GCA Launcher",
                         "CFBundleExecutable": executable,
                         "CFBundlePackageType": "APPL",
+                        "CFBundleIconFile": "AppIcon.icns",
                         "CFBundleShortVersionString": version,
                         "CFBundleVersion": version,
                         "NSHighResolutionCapable": True,
