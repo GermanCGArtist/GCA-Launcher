@@ -99,7 +99,17 @@ jobs:
             --notes-file - <<'NOTES'
           Download and extract the ZIP for your operating system and CPU. Open GCA Launcher.app on macOS, gca-launcher.exe on Windows, or gca-launcher on Linux.
 
-          This release adds rounded project logos and an in-app GitHub updater. After installing this release, select **Check launcher updates** in a writable installation to get future versions.
+          Fixes in this release:
+
+          - Uninstalling an app while it runs on Windows no longer damages the installation. Close the app and try again.
+          - The launcher suggests the standard Stage download on Windows and keeps the OptiX variant if you installed it.
+          - Every download is verified against the SHA-256 digest from GitHub. Releases without a checksum are refused.
+          - The launcher notices when an app has updated itself, and reads the new version from Stage.
+          - Startup problems, such as a second launcher window, now show a message.
+          - Files left behind by earlier updates are removed at startup.
+          - Neurath has its project icon.
+
+          Select **Check launcher updates** in an existing installation to get this version.
 
           The archives include the launcher’s application dependencies. Linux uses the desktop and graphics libraries provided by the system. The macOS bundles are ad hoc signed and are not notarized. Each download has a SHA-256 checksum.
           NOTES

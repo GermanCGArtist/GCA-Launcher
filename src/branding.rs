@@ -42,7 +42,7 @@ pub fn app(ui: &mut Ui, repo: &str, size: f32) {
             "modsundbots-logo",
             include_bytes!("../assets/project-icons/modsundbots.png"),
         ),
-        "germancgartist/neurat" => (
+        "germancgartist/neurath" => (
             "neurat-logo",
             include_bytes!("../assets/project-icons/neurat.png"),
         ),

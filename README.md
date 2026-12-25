@@ -18,7 +18,7 @@ The launcher targets macOS, Windows, and Linux. Linux builds may require the dev
 
 ## Project icons
 
-The launcher matches project logos by GitHub repository name for Dürer, GCA Launcher, Liskov, Liskov Extras, Manhattan, Manhattan Fleet Server, Mods und Bots, Neurat, Stage, and Vitruvius. Original PNG and Blender icon resources are kept in [`icons/`](icons/).
+The launcher matches project logos by GitHub repository name for Dürer, GCA Launcher, Liskov, Liskov Extras, Manhattan, Manhattan Fleet Server, Mods und Bots, Neurath, Stage, and Vitruvius. Original PNG and Blender icon resources are kept in [`icons/`](icons/).
 
 ## Launcher updates
 
@@ -29,13 +29,13 @@ Release archives include the launcher’s application code and Rust dependencies
 ## Manage apps
 
 1. Select an app or add a public repository by entering its GitHub URL or `owner/repository`.
-2. Check the latest stable release. The launcher suggests an archive when a single filename matches your OS and CPU. You can also choose an archive yourself.
+2. Check the latest stable release. The launcher suggests the standard archive for your OS and CPU and keeps the variant you installed, such as Stage with NVIDIA OptiX. You can also choose an archive yourself.
 3. Install or update with the selected archive, then use its **Launch** button. Dürer exposes both the viewer and the command-line executable.
-4. Use **Uninstall** to remove a managed installation. Once uninstalled, you can remove the repository from the library too.
+4. Close the app, then use **Uninstall** to remove a managed installation. Once uninstalled, you can remove the repository from the library too.
 
 The launcher supports ZIP, TAR.GZ, and TGZ release assets. Archives need regular files and directories, with executable permissions for Unix binaries. Native macOS app bundles and Windows executables are recognized automatically. Private repositories, source-only releases, and platform-specific installers are outside the current scope.
 
-Downloads and library metadata are stored in the user's local application data directory. Updates extract into a new directory before switching the installed version. Where GitHub publishes a matching `.sha256` asset, the launcher verifies it before extraction.
+Downloads and library metadata are stored in the user's local application data directory. Updates extract into a new directory before switching the installed version. The launcher verifies every download against the SHA-256 digest from GitHub, or against a matching `.sha256` asset, and refuses releases that have neither.
 
 ## License
 

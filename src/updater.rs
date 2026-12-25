@@ -5,6 +5,8 @@ use reqwest::blocking::Client;
 
 use crate::releases::{self, App, Release};
 
+const WORK_PREFIX: &str = ".gca-update-";
+
 fn version(tag: &str) -> Option<(u64, u64, u64)> {
     let mut parts = tag.strip_prefix('v').unwrap_or(tag).split('.');
     let result = (
@@ -48,6 +50,47 @@ pub fn install(client: &Client, release: &Release, progress: impl Fn(f32)) -> Re
     install_at(client, release, progress, &executable)
 }
 
+fn installation(executable: &Path) -> Result<&Path> {
+    if cfg!(target_os = "macos") {
+        executable
+            .ancestors()
+            .find(|path| path.extension().is_some_and(|ext| ext == "app"))
+            .context("Open the launcher from its extracted macOS app bundle to update it")
+    } else {
+        Ok(executable)
+    }
+}
+
+/// Removes the previous launcher, which Windows keeps locked until it closes.
+pub fn remove_finished_updates() {
+    if let Ok(executable) = std::env::current_exe()
+        && let Ok(installed) = installation(&executable)
+        && let Some(parent) = installed.parent()
+    {
+        remove_work_directories(parent);
+    }
+}
+
+fn remove_work_directories(parent: &Path) {
+    for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let ours = entry.file_name().to_string_lossy().starts_with(WORK_PREFIX)
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && fs::read_dir(&path).is_ok_and(|mut entries| {
+                entries.all(|entry| {
+                    entry.is_ok_and(|entry| {
+                        ["incoming", "previous"]
+                            .iter()
+                            .any(|name| entry.file_name() == *name)
+                    })
+                })
+            });
+        if ours {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
 fn install_at(
     client: &Client,
     release: &Release,
@@ -59,28 +102,25 @@ fn install_at(
         .find(|asset| asset.name == archive_name())
         .context("The launcher update archive is missing")?;
 
-    let (installed, packaged) = if cfg!(target_os = "macos") {
-        let bundle = executable
-            .ancestors()
-            .find(|path| path.extension().is_some_and(|ext| ext == "app"))
-            .context("Open the launcher from its extracted macOS app bundle to update it")?;
-        (bundle, "GCA Launcher.app")
+    let installed = installation(executable)?;
+    let packaged = if cfg!(target_os = "macos") {
+        "GCA Launcher.app"
     } else if cfg!(target_os = "windows") {
-        (executable, "gca-launcher.exe")
+        "gca-launcher.exe"
     } else {
-        (executable, "gca-launcher")
+        "gca-launcher"
     };
 
     let parent = installed
         .parent()
         .context("Missing launcher install directory")?;
     let work = tempfile::Builder::new()
-        .prefix(".gca-update-")
+        .prefix(WORK_PREFIX)
         .tempdir_in(parent)
         .context("The launcher directory must be writable. Move the app to a writable folder.")?;
     let incoming = work.path().join("incoming");
     fs::create_dir(&incoming)?;
-    releases::download_and_unpack(client, release, asset, &incoming, true, progress)?;
+    releases::download_and_unpack(client, release, asset, &incoming, progress)?;
     let next = incoming.join(packaged);
     if cfg!(target_os = "macos") {
         ensure!(
@@ -151,6 +191,23 @@ mod tests {
         let release = releases::latest(&client, &app)?.context("No launcher release")?;
         install_at(&client, &release, |_| {}, &installed)?;
         assert!(fs::metadata(installed)?.len() > 1024);
+        Ok(())
+    }
+
+    #[test]
+    fn removes_only_its_own_work_directories() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let finished = root.path().join(".gca-update-a");
+        let foreign = root.path().join(".gca-update-b");
+        fs::create_dir_all(finished.join("incoming"))?;
+        fs::write(finished.join("previous"), b"old version")?;
+        fs::create_dir(&foreign)?;
+        fs::write(foreign.join("notes.txt"), b"keep")?;
+        fs::write(root.path().join("launcher"), b"current")?;
+        remove_work_directories(root.path());
+        assert!(!finished.exists());
+        assert!(foreign.join("notes.txt").exists());
+        assert!(root.path().join("launcher").exists());
         Ok(())
     }
 

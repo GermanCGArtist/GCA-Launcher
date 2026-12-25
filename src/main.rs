@@ -7,12 +7,12 @@ mod theme;
 mod updater;
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     path::PathBuf,
     sync::mpsc::{self, Receiver},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use directories::ProjectDirs;
 use eframe::egui::{self, RichText};
 use releases::{App, Installed, Release};
@@ -21,7 +21,7 @@ use theme::{ButtonTone, Palette, ThemePreset, term_button, term_surface};
 const TITLE: &str = "GCA Launcher";
 
 enum Event {
-    Checked(usize, Result<Option<Release>>),
+    Checked(usize, Result<Option<Release>>, Option<Installed>),
     Progress(f32),
     Installed(usize, Result<Installed>),
     LauncherChecked(Result<Option<Release>>),
@@ -59,8 +59,14 @@ impl Launcher {
             .truncate(false)
             .write(true)
             .open(root.join("launcher.lock"))?;
-        lock.try_lock()
-            .context("GCA Launcher is already using this library")?;
+        match lock.try_lock() {
+            Err(TryLockError::WouldBlock) => bail!("GCA Launcher is already running."),
+            result => result.context("Could not lock the app library")?,
+        }
+        updater::remove_finished_updates();
+        releases::remove_stale_releases(&root);
+        let trash_root = root.clone();
+        std::thread::spawn(move || releases::purge_trash(&trash_root));
         let apps: Vec<App> = match releases::read_json(&root.join("library.json"))? {
             Some(apps) => apps,
             None => ["Duerer", "Stage", "modsundbots"]
@@ -152,14 +158,21 @@ impl Launcher {
 
     fn select(&mut self, index: usize) {
         self.selected = index;
-        self.asset = self.releases[index].as_ref().and_then(Release::suggested);
+        self.asset = self.suggested(index);
         self.confirm_uninstall = false;
         self.status = None;
+    }
+
+    fn suggested(&self, index: usize) -> Option<String> {
+        self.releases[index]
+            .as_ref()?
+            .suggested(self.installed[index].as_ref())
     }
 
     fn check(&mut self, ctx: &egui::Context) {
         let index = self.selected;
         let app = self.apps[index].clone();
+        let root = self.root.clone();
         let (sender, receiver) = mpsc::channel();
         let ctx = ctx.clone();
         self.busy = Some("Checking GitHub…");
@@ -167,7 +180,8 @@ impl Launcher {
         self.events = Some(receiver);
         std::thread::spawn(move || {
             let result = releases::client().and_then(|client| releases::latest(&client, &app));
-            let _ = sender.send(Event::Checked(index, result));
+            let installed = app.refresh(&root).ok().flatten();
+            let _ = sender.send(Event::Checked(index, result, installed));
             ctx.request_repaint();
         });
     }
@@ -230,12 +244,15 @@ impl Launcher {
         while let Some(receiver) = &self.events {
             match receiver.try_recv() {
                 Ok(Event::Progress(progress)) => self.progress = Some(progress),
-                Ok(Event::Checked(index, result)) => {
+                Ok(Event::Checked(index, result, installed)) => {
+                    if installed.is_some() {
+                        self.installed[index] = installed;
+                    }
                     match result {
                         Ok(release) => {
                             self.releases[index] = release;
                             self.checked[index] = true;
-                            self.asset = self.releases[index].as_ref().and_then(Release::suggested);
+                            self.asset = self.suggested(index);
                         }
                         Err(error) => self.set_status(Err(error), ""),
                     }
@@ -340,6 +357,11 @@ impl Launcher {
             theme::section_header(ui, palette, "Installed", palette.focus);
             if let Some(installed) = &installation {
                 ui.label(format!("{}  ·  {}", installed.tag, installed.asset));
+                if installed.self_updated {
+                    ui.label(
+                        "The app has updated itself since then. Its current version is unknown.",
+                    );
+                }
                 if installed.targets.is_empty() {
                     ui.label("This archive has no launchable executable for this platform.");
                 }
@@ -380,19 +402,24 @@ impl Launcher {
                     return;
                 }
                 ui.horizontal_wrapped(|ui| {
+                    let selected = release
+                        .choices()
+                        .find(|asset| Some(&asset.name) == self.asset.as_ref())
+                        .map_or("Choose release archive".to_owned(), |asset| asset.label());
                     egui::ComboBox::from_id_salt(("archive", index))
-                        .selected_text(self.asset.as_deref().unwrap_or("Choose release archive"))
+                        .selected_text(selected)
                         .show_ui(ui, |ui| {
                             for asset in release.choices() {
                                 ui.selectable_value(
                                     &mut self.asset,
                                     Some(asset.name.clone()),
-                                    &asset.name,
+                                    asset.label(),
                                 );
                             }
                         });
                     if let Some(asset) = self.asset.clone() {
                         let label = match &installation {
+                            Some(installed) if installed.self_updated => "Install this version",
                             Some(installed)
                                 if installed.tag == release.tag_name
                                     && installed.asset == asset =>
@@ -537,6 +564,26 @@ impl eframe::App for Launcher {
     }
 }
 
+/// Shown instead of the library when it cannot be opened. Release builds have no console on Windows.
+struct StartupError(String);
+
+impl eframe::App for StartupError {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        let palette = Palette::for_preset(ThemePreset::SynthTerminal);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(palette.panel).inner_margin(20))
+            .show(ctx, |ui| {
+                ui.heading("GCA Launcher could not start");
+                ui.add_space(10.0);
+                ui.colored_label(palette.danger, &self.0);
+                ui.add_space(14.0);
+                if term_button(ui, &palette, "Close", ButtonTone::Secondary).clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+    }
+}
+
 fn main() -> eframe::Result<()> {
     eframe::run_native(
         TITLE,
@@ -549,8 +596,10 @@ fn main() -> eframe::Result<()> {
         },
         Box::new(|cc| {
             theme::apply_theme(&cc.egui_ctx, ThemePreset::SynthTerminal);
-            let mut launcher =
-                Launcher::new().map_err(|error| std::io::Error::other(format!("{error:#}")))?;
+            let mut launcher = match Launcher::new() {
+                Ok(launcher) => launcher,
+                Err(error) => return Ok(Box::new(StartupError(format!("{error:#}")))),
+            };
             if !launcher.apps.is_empty() && launcher.status.is_none() {
                 launcher.check(&cc.egui_ctx);
             }

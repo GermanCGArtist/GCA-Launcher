@@ -2,8 +2,8 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
-    process::Command,
-    time::Duration,
+    process::{Command, Stdio},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -58,11 +58,52 @@ impl App {
     }
 
     pub fn installed(&self, root: &Path) -> Result<Option<Installed>> {
-        read_json(&self.folder(root).join("installed.json"))
+        let path = self.folder(root).join("installed.json");
+        let Some(mut installed) = read_json::<Installed>(&path)? else {
+            return Ok(None);
+        };
+        // The metadata is written after extraction, so a newer executable was replaced by the app.
+        let recorded = fs::metadata(&path)?.modified()?;
+        let directory = self.folder(root).join(&installed.directory);
+        installed.self_updated = installed
+            .targets
+            .iter()
+            .filter_map(|target| modified(&directory.join(target)))
+            .any(|time| time > recorded);
+        Ok(Some(installed))
+    }
+
+    /// Reads the installation and records the new version if the app updated itself and can report it.
+    pub fn refresh(&self, root: &Path) -> Result<Option<Installed>> {
+        let Some(mut installed) = self.installed(root)? else {
+            return Ok(None);
+        };
+        // Other apps open their window when they receive --version.
+        if installed.self_updated
+            && self.repo.eq_ignore_ascii_case("germancgartist/stage")
+            && let Some(target) = installed.targets.first()
+        {
+            let folder = self.folder(root);
+            let mut executable = folder.join(&installed.directory).join(target);
+            if extension(target, "app") {
+                executable.push("Contents/MacOS/stage");
+            }
+            if let Some(version) = reported_version(&executable) {
+                installed.tag = format!("v{version}");
+                installed.self_updated = false;
+                write_json(&folder.join("installed.json"), &installed)?;
+            }
+        }
+        Ok(Some(installed))
     }
 
     pub fn uninstall(&self, root: &Path) -> Result<()> {
-        fs::remove_dir_all(self.folder(root)).context("Could not remove the managed installation")
+        discard(root, &self.folder(root)).with_context(|| {
+            format!(
+                "Could not uninstall {}. Close it and try again",
+                self.name()
+            )
+        })
     }
 }
 
@@ -71,9 +112,18 @@ pub struct Asset {
     pub name: String,
     browser_download_url: String,
     size: u64,
+    digest: Option<String>,
 }
 
 impl Asset {
+    pub fn label(&self) -> String {
+        if self.name.to_ascii_lowercase().contains("optix") {
+            format!("{} (NVIDIA OptiX)", self.name)
+        } else {
+            self.name.clone()
+        }
+    }
+
     fn supported(&self) -> bool {
         let name = self.name.to_ascii_lowercase();
         [".zip", ".tar.gz", ".tgz"]
@@ -93,7 +143,13 @@ impl Release {
         self.assets.iter().filter(|asset| asset.supported())
     }
 
-    pub fn suggested(&self) -> Option<String> {
+    /// Keeps the installed variant, or picks the standard archive for this platform.
+    pub fn suggested(&self, installed: Option<&Installed>) -> Option<String> {
+        if let Some(installed) = installed
+            && self.choices().any(|asset| asset.name == installed.asset)
+        {
+            return Some(installed.asset.clone());
+        }
         let archs: &[&str] = match std::env::consts::ARCH {
             "aarch64" => &["aarch64", "arm64"],
             "x86_64" => &["x86_64", "x64", "amd64"],
@@ -105,13 +161,28 @@ impl Release {
             "windows" => &["windows", "win64"],
             _ => return None,
         };
-        let mut matching = self.choices().filter(|asset| {
+        let matching: Vec<&Asset> = self
+            .choices()
+            .filter(|asset| {
+                let name = asset.name.to_ascii_lowercase();
+                archs.iter().any(|arch| name.contains(arch))
+                    && systems.iter().any(|os| name.contains(os))
+            })
+            .collect();
+        if let [only] = matching[..] {
+            return Some(only.name.clone());
+        }
+        // Variants add a suffix after the platform, such as "-optix-cuda".
+        let mut standard = matching.into_iter().filter(|asset| {
             let name = asset.name.to_ascii_lowercase();
-            archs.iter().any(|arch| name.contains(arch))
-                && systems.iter().any(|os| name.contains(os))
+            let stem = [".zip", ".tar.gz", ".tgz"]
+                .iter()
+                .find_map(|ext| name.strip_suffix(ext))
+                .unwrap_or(&name);
+            archs.iter().chain(systems).any(|part| stem.ends_with(part))
         });
-        let first = matching.next()?;
-        matching.next().is_none().then(|| first.name.clone())
+        let first = standard.next()?;
+        standard.next().is_none().then(|| first.name.clone())
     }
 }
 
@@ -121,6 +192,8 @@ pub struct Installed {
     pub asset: String,
     directory: String,
     pub targets: Vec<PathBuf>,
+    #[serde(skip)]
+    pub self_updated: bool,
 }
 
 impl Installed {
@@ -136,6 +209,113 @@ impl Installed {
                 .with_context(|| format!("Could not launch {}", target.display()))?;
         }
         Ok(())
+    }
+}
+
+fn modified(target: &Path) -> Option<SystemTime> {
+    if target.is_dir() {
+        return fs::read_dir(target.join("Contents/MacOS"))
+            .ok()?
+            .filter_map(|entry| entry.ok()?.metadata().ok()?.modified().ok())
+            .max();
+    }
+    fs::metadata(target).ok()?.modified().ok()
+}
+
+fn reported_version(executable: &Path) -> Option<String> {
+    let mut command = Command::new(executable);
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn().ok()?;
+    let started = Instant::now();
+    while child.try_wait().ok()?.is_none() {
+        if started.elapsed() > Duration::from_secs(5) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut text = String::new();
+    child
+        .stdout
+        .take()?
+        .take(4096)
+        .read_to_string(&mut text)
+        .ok()?;
+    parse_version(&text)
+}
+
+fn parse_version(text: &str) -> Option<String> {
+    let version = text.split_whitespace().nth(1)?;
+    (version.starts_with(|c: char| c.is_ascii_digit()) && version.contains('.'))
+        .then(|| version.to_owned())
+}
+
+/// Moves a directory out of use in one step before deleting it, so a failure leaves its files
+/// intact. Refuses while an app inside is running on Windows, where deletion would stop halfway.
+fn discard(root: &Path, directory: &Path) -> Result<()> {
+    #[cfg(windows)]
+    ensure_not_running(directory)?;
+    let trash = root.join("trash");
+    fs::create_dir_all(&trash)?;
+    let slot = tempfile::Builder::new().tempdir_in(&trash)?;
+    fs::rename(directory, slot.path().join("removed"))?;
+    // Dropping the slot deletes it. purge_trash retries anything that remains.
+    Ok(())
+}
+
+/// Windows denies write access to an executable while it runs.
+#[cfg(windows)]
+fn ensure_not_running(directory: &Path) -> Result<()> {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let mut executables = Vec::new();
+    find_targets(directory, directory, &mut executables)?;
+    for executable in executables {
+        if let Err(error) = File::options()
+            .write(true)
+            .open(directory.join(&executable))
+        {
+            ensure!(
+                error.raw_os_error() != Some(ERROR_SHARING_VIOLATION),
+                "{} is in use",
+                executable.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn purge_trash(root: &Path) {
+    let _ = fs::remove_dir_all(root.join("trash"));
+}
+
+/// Removes release directories that an update or an interrupted download left behind.
+/// Call it before any installation starts.
+pub fn remove_stale_releases(root: &Path) {
+    let Ok(folders) = fs::read_dir(root.join("apps")) else {
+        return;
+    };
+    for folder in folders.flatten().map(|entry| entry.path()) {
+        let Ok(installed) = read_json::<Installed>(&folder.join("installed.json")) else {
+            continue;
+        };
+        let current = installed.map(|installed| installed.directory);
+        for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("release-") && Some(&name) != current.as_ref() {
+                let _ = discard(root, &entry.path());
+            }
+        }
     }
 }
 
@@ -200,7 +380,18 @@ pub fn install(
     let staging = tempfile::Builder::new()
         .prefix("release-")
         .tempdir_in(&folder)?;
-    download_and_unpack(client, release, asset, staging.path(), false, progress)?;
+    download_and_unpack(client, release, asset, staging.path(), progress)?;
+    finish_install(app, root, &release.tag_name, &asset.name, staging)
+}
+
+fn finish_install(
+    app: &App,
+    root: &Path,
+    tag: &str,
+    asset: &str,
+    staging: tempfile::TempDir,
+) -> Result<Installed> {
+    let folder = app.folder(root);
     let mut targets = Vec::new();
     find_targets(staging.path(), staging.path(), &mut targets)?;
     targets.sort();
@@ -226,7 +417,8 @@ pub fn install(
             "This archive did not contain the expected executable for this platform"
         );
     }
-    let previous = app.installed(root)?;
+    // Damaged metadata must not block a reinstall. The next start removes the old files.
+    let previous = app.installed(root).ok().flatten();
     let directory = staging
         .path()
         .file_name()
@@ -234,16 +426,17 @@ pub fn install(
         .to_string_lossy()
         .into_owned();
     let installed = Installed {
-        tag: release.tag_name.clone(),
-        asset: asset.name.clone(),
+        tag: tag.to_owned(),
+        asset: asset.to_owned(),
         directory,
         targets,
+        self_updated: false,
     };
     write_json(&folder.join("installed.json"), &installed)?;
     let _ = staging.keep();
     if let Some(previous) = previous {
-        // A running process may still hold files open, especially on Windows.
-        let _ = fs::remove_dir_all(folder.join(previous.directory));
+        // This fails on Windows while the old version runs. The next start removes it.
+        let _ = discard(root, &folder.join(previous.directory));
     }
     Ok(installed)
 }
@@ -253,11 +446,47 @@ pub fn download_and_unpack(
     release: &Release,
     asset: &Asset,
     destination: &Path,
-    require_checksum: bool,
+    progress: impl Fn(f32),
+) -> Result<()> {
+    let expected = match asset.digest.as_deref() {
+        Some(digest) => digest
+            .strip_prefix("sha256:")
+            .context("GitHub published an unsupported checksum")?
+            .to_owned(),
+        None => {
+            let name = format!("{}.sha256", asset.name);
+            let checksum = release
+                .assets
+                .iter()
+                .find(|other| other.name == name)
+                .context("The release has no SHA-256 checksum")?;
+            let mut text = String::new();
+            download(client, checksum)?
+                .take(4096)
+                .read_to_string(&mut text)?;
+            text.split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        }
+    };
+    verify_and_unpack(
+        download(client, asset)?,
+        asset,
+        &expected,
+        destination,
+        progress,
+    )
+}
+
+fn verify_and_unpack(
+    mut response: impl Read,
+    asset: &Asset,
+    expected: &str,
+    destination: &Path,
     progress: impl Fn(f32),
 ) -> Result<()> {
     let mut archive = tempfile::tempfile_in(destination)?;
-    let mut response = download(client, asset)?;
     let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buffer = [0; 65536];
     let mut received = 0u64;
@@ -284,26 +513,10 @@ pub fn download_and_unpack(
         asset.size == received,
         "Release download size did not match GitHub metadata"
     );
-    let checksum_name = format!("{}.sha256", asset.name);
-    let checksum = release
-        .assets
-        .iter()
-        .find(|other| other.name == checksum_name);
     ensure!(
-        !require_checksum || checksum.is_some(),
-        "The release has no SHA-256 checksum"
+        hex::encode(hasher.finish()).eq_ignore_ascii_case(expected),
+        "SHA-256 verification failed"
     );
-    if let Some(checksum) = checksum {
-        let mut text = String::new();
-        download(client, checksum)?
-            .take(4096)
-            .read_to_string(&mut text)?;
-        let expected = text.split_whitespace().next().unwrap_or_default();
-        ensure!(
-            hex::encode(hasher.finish()).eq_ignore_ascii_case(expected),
-            "SHA-256 verification failed"
-        );
-    }
 
     use std::io::{Seek, SeekFrom};
     archive.seek(SeekFrom::Start(0))?;
@@ -422,6 +635,171 @@ mod tests {
         Ok(())
     }
 
+    fn asset(name: &str) -> Asset {
+        Asset {
+            name: name.into(),
+            browser_download_url: String::new(),
+            size: 0,
+            digest: None,
+        }
+    }
+
+    const PROGRAM: &str = if cfg!(windows) { "tool.exe" } else { "tool" };
+
+    fn install_fake(app: &App, root: &Path, tag: &str, program: &[u8]) -> Result<Installed> {
+        let folder = app.folder(root);
+        fs::create_dir_all(&folder)?;
+        let staging = tempfile::Builder::new()
+            .prefix("release-")
+            .tempdir_in(&folder)?;
+        let path = staging.path().join(PROGRAM);
+        fs::write(&path, program)?;
+        set_executable(&path, 0o755)?;
+        finish_install(app, root, tag, "tool.zip", staging)
+    }
+
+    fn releases_on_disk(app: &App, root: &Path) -> usize {
+        fs::read_dir(app.folder(root))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().is_dir())
+            .count()
+    }
+
+    #[test]
+    fn suggests_the_standard_archive_and_keeps_the_installed_variant() {
+        let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+        let standard = format!("Stage-{platform}.zip");
+        let optix = format!("Stage-{platform}-optix-cuda.zip");
+        let mut release = Release {
+            tag_name: "v1.0.0".into(),
+            assets: vec![asset(&optix), asset(&standard), asset("Stage-other.zip")],
+        };
+        assert_eq!(release.suggested(None), Some(standard));
+        let mut installed = Installed {
+            tag: "v0.9.0".into(),
+            asset: optix.clone(),
+            directory: String::new(),
+            targets: Vec::new(),
+            self_updated: false,
+        };
+        assert_eq!(release.suggested(Some(&installed)), Some(optix.clone()));
+        installed.asset = "renamed.zip".into();
+        release.assets.truncate(1);
+        assert_eq!(release.suggested(Some(&installed)), Some(optix));
+    }
+
+    #[test]
+    fn unpacks_only_archives_that_match_the_checksum() -> Result<()> {
+        let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        writer.start_file("tool", zip::write::SimpleFileOptions::default())?;
+        writer.write_all(b"program")?;
+        let bytes = writer.finish()?.into_inner();
+        let digest = hex::encode(ring::digest::digest(&ring::digest::SHA256, &bytes));
+        let mut asset = asset("tool.zip");
+        asset.size = bytes.len() as u64;
+        let root = tempfile::tempdir()?;
+        let wrong = "0".repeat(64);
+        assert!(verify_and_unpack(&bytes[..], &asset, &wrong, root.path(), |_| {}).is_err());
+        assert!(!root.path().join("tool").exists());
+        verify_and_unpack(&bytes[..], &asset, &digest, root.path(), |_| {})?;
+        assert_eq!(fs::read(root.path().join("tool"))?, b"program");
+        Ok(())
+    }
+
+    #[test]
+    fn requires_a_checksum_before_downloading() -> Result<()> {
+        let release = Release {
+            tag_name: "v1".into(),
+            assets: vec![asset("tool.zip")],
+        };
+        let root = tempfile::tempdir()?;
+        let error = download_and_unpack(
+            &client()?,
+            &release,
+            &release.assets[0],
+            root.path(),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("no SHA-256 checksum"));
+        Ok(())
+    }
+
+    #[test]
+    fn detects_executables_replaced_after_installation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = App::parse("owner/tool")?;
+        let installed = install_fake(&app, root.path(), "v1", b"one")?;
+        assert!(!app.installed(root.path())?.unwrap().self_updated);
+        let program = app
+            .folder(root.path())
+            .join(&installed.directory)
+            .join(PROGRAM);
+        File::options()
+            .write(true)
+            .open(program)?
+            .set_modified(SystemTime::now() + Duration::from_secs(60))?;
+        assert!(app.refresh(root.path())?.unwrap().self_updated);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_reported_versions() {
+        assert_eq!(parse_version("Stage 0.5.1\n").as_deref(), Some("0.5.1"));
+        assert_eq!(parse_version("Stage"), None);
+        assert_eq!(parse_version("unknown option"), None);
+    }
+
+    #[test]
+    fn cleanup_keeps_only_the_installed_release() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = App::parse("owner/tool")?;
+        install_fake(&app, root.path(), "v1", b"one")?;
+        install_fake(&app, root.path(), "v2", b"two")?;
+        assert_eq!(releases_on_disk(&app, root.path()), 1);
+        fs::create_dir(app.folder(root.path()).join("release-interrupted"))?;
+        remove_stale_releases(root.path());
+        purge_trash(root.path());
+        assert_eq!(releases_on_disk(&app, root.path()), 1);
+        assert_eq!(app.installed(root.path())?.unwrap().tag, "v2");
+        assert!(!root.path().join("trash").exists());
+        app.uninstall(root.path())?;
+        assert!(app.installed(root.path())?.is_none());
+        assert!(!app.folder(root.path()).exists());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_running_app_survives_uninstall_update_and_cleanup() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = App::parse("owner/tool")?;
+        let system = std::env::var("SystemRoot")?;
+        let program = fs::read(Path::new(&system).join("System32/PING.EXE"))?;
+        let first = install_fake(&app, root.path(), "v1", &program)?;
+        let directory = app.folder(root.path()).join(&first.directory);
+        fs::write(directory.join("data.bin"), b"data")?;
+        let mut child = Command::new(directory.join(PROGRAM))
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()?;
+        let uninstall = app.uninstall(root.path());
+        let after_uninstall = app.installed(root.path());
+        let update = install_fake(&app, root.path(), "v2", &program);
+        remove_stale_releases(root.path());
+        let intact = directory.join("data.bin").exists() && directory.join(PROGRAM).exists();
+        child.kill()?;
+        child.wait()?;
+        assert!(format!("{:#}", uninstall.unwrap_err()).contains("in use"));
+        assert_eq!(after_uninstall?.unwrap().tag, "v1");
+        assert_eq!(update?.tag, "v2");
+        assert!(intact);
+        remove_stale_releases(root.path());
+        assert!(!directory.exists());
+        app.uninstall(root.path())
+    }
+
     #[test]
     #[ignore = "downloads the official public GitHub release assets"]
     fn official_release_installations() -> Result<()> {
@@ -431,7 +809,7 @@ mod tests {
             let app = App::parse(&format!("GermanCGArtist/{repo}"))?;
             let release = latest(&client, &app)?.context("No stable release")?;
             let asset = release
-                .suggested()
+                .suggested(None)
                 .context("No archive for this platform")?;
             let installed = install(&client, &app, root.path(), &release, &asset, |_| {})
                 .with_context(|| format!("Installing {repo} from {asset}"))?;
